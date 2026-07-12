@@ -210,6 +210,72 @@ class BatteryDrainRateSensor(SensorEntity):
             )
         )
         await self._async_update_drain_rate()
+        self.hass.async_create_task(self._async_backfill_statistics())
+
+    async def _async_backfill_statistics(self) -> None:
+        """Backfill this sensor's long-term statistics from source history.
+
+        Recomputes the windowed drain rate for each past hour using the
+        source entity's hourly statistics, so this sensor shows historical
+        drain rates from before the instance was created.
+        """
+        window = timedelta(hours=self._window_hours)
+        start_time = dt_util.utcnow() - BACKFILL_MAX_AGE - window
+
+        stats = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start_time,
+            None,
+            {self._source_entity},
+            "hour",
+            None,
+            {"mean"},
+        )
+        rows = stats.get(self._source_entity)
+        if not rows:
+            return
+
+        # (epoch_seconds, mean_value) points of the source battery level.
+        points: list[tuple[float, float]] = [
+            (row["start"], row["mean"])
+            for row in rows
+            if row.get("mean") is not None
+        ]
+        if len(points) < 2:
+            return
+
+        window_seconds = window.total_seconds()
+        statistic_data: list[StatisticData] = []
+        left = 0
+        for right, (hour_ts, _) in enumerate(points):
+            # Slide the window: keep points within [hour_ts - window, hour_ts].
+            while points[left][0] < hour_ts - window_seconds:
+                left += 1
+            rate = _drain_rate_per_hour(points[left : right + 1])
+            if rate is None:
+                continue
+            statistic_data.append(
+                StatisticData(
+                    start=dt_util.utc_from_timestamp(hour_ts),
+                    mean=rate,
+                    min=rate,
+                    max=rate,
+                )
+            )
+
+        if not statistic_data:
+            return
+
+        metadata = StatisticMetaData(
+            has_sum=False,
+            name=None,
+            source="recorder",
+            statistic_id=self.entity_id,
+            unit_of_measurement="%/h",
+            **_MEAN_METADATA,
+        )
+        async_import_statistics(self.hass, metadata, statistic_data)
 
     @callback
     def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
