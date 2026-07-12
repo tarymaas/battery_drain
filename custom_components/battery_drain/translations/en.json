@@ -1,0 +1,14 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Battery Drain",
+        "description": "Select the battery sensor to mirror.",
+        "data": {
+          "name": "Name",
+          "source_entity": "Battery level input"
+        }
+      }
+    }
+  }
+}

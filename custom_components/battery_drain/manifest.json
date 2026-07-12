@@ -1,0 +1,11 @@
+{
+  "domain": "battery_drain",
+  "name": "Battery Drain",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/",
+  "iot_class": "local_polling",
+  "integration_type": "helper",
+  "requirements": [],
+  "version": "0.1.0"
+}
