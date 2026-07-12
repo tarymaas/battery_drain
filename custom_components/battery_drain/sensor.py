@@ -5,6 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from homeassistant.components.recorder import get_instance, history
+from homeassistant.components.recorder.statistics import (
+    StatisticData,
+    StatisticMetaData,
+    async_import_statistics,
+    statistics_during_period,
+)
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -31,6 +37,16 @@ from .const import (
 
 # How often the drain rate is recomputed from history.
 UPDATE_INTERVAL = timedelta(minutes=5)
+
+# How far back statistics are backfilled from the source entity.
+BACKFILL_MAX_AGE = timedelta(days=365)
+
+try:  # HA 2025.4+ uses mean_type instead of has_mean
+    from homeassistant.components.recorder.models import StatisticMeanType
+
+    _MEAN_METADATA = {"mean_type": StatisticMeanType.ARITHMETIC}
+except ImportError:  # older Home Assistant versions
+    _MEAN_METADATA = {"has_mean": True}
 
 
 def _device_info(entry: ConfigEntry, name: str) -> DeviceInfo:
@@ -75,7 +91,7 @@ class BatteryDrainSensor(SensorEntity):
     ) -> None:
         """Initialize the sensor."""
         self._source_entity = source_entity
-        self._attr_name = "Output"
+        self._attr_name = "Battery level"
         self._attr_unique_id = f"{entry.entry_id}_output"
         self._attr_device_info = _device_info(entry, name)
 
@@ -87,6 +103,48 @@ class BatteryDrainSensor(SensorEntity):
             )
         )
         self._update_from_source()
+        self.hass.async_create_task(self._async_backfill_statistics())
+
+    async def _async_backfill_statistics(self) -> None:
+        """Backfill this sensor's long-term statistics from the source entity.
+
+        Imports the source's hourly statistics (mean/min/max) so this sensor
+        shows historical data from before the instance was created.
+        """
+        start_time = dt_util.utcnow() - BACKFILL_MAX_AGE
+
+        stats = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start_time,
+            None,
+            {self._source_entity},
+            "hour",
+            None,
+            {"mean", "min", "max"},
+        )
+        rows = stats.get(self._source_entity)
+        if not rows:
+            return
+
+        metadata = StatisticMetaData(
+            has_sum=False,
+            name=None,
+            source="recorder",
+            statistic_id=self.entity_id,
+            unit_of_measurement=PERCENTAGE,
+            **_MEAN_METADATA,
+        )
+        statistic_data = [
+            StatisticData(
+                start=dt_util.utc_from_timestamp(row["start"]),
+                mean=row.get("mean"),
+                min=row.get("min"),
+                max=row.get("max"),
+            )
+            for row in rows
+        ]
+        async_import_statistics(self.hass, metadata, statistic_data)
 
     @callback
     def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
