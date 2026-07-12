@@ -10,6 +10,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
@@ -35,14 +36,21 @@ class BatteryDrainSensor(SensorEntity):
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_should_poll = False
+    _attr_has_entity_name = True
 
     def __init__(
         self, entry: ConfigEntry, name: str, source_entity: str
     ) -> None:
         """Initialize the sensor."""
         self._source_entity = source_entity
-        self._attr_name = name
+        self._attr_name = "Output"
         self._attr_unique_id = f"{entry.entry_id}_output"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=name,
+            manufacturer="Battery Drain",
+            model="Battery Drain instance",
+        )
 
     async def async_added_to_hass(self) -> None:
         """Register callbacks and set the initial state."""

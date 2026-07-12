@@ -1,4 +1,4 @@
-# battery_drain
+# Battery Drain
 
 Home Assistant integration for monitoring battery drain and lifetime.
 
