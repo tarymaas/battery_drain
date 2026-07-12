@@ -10,8 +10,14 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import Platform
 from homeassistant.helpers import selector
 
-from .const import CONF_NAME, CONF_SOURCE_ENTITY, DEFAULT_NAME, DOMAIN
-
+from .const import (
+    CONF_NAME,
+    CONF_SOURCE_ENTITY,
+    CONF_WINDOW_HOURS,
+    DEFAULT_NAME,
+    DEFAULT_WINDOW_HOURS,
+    DOMAIN,
+)
 
 class BatteryDrainConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Battery Drain."""
@@ -37,6 +43,17 @@ class BatteryDrainConfigFlow(ConfigFlow, domain=DOMAIN):
                     selector.EntitySelectorConfig(
                         domain=Platform.SENSOR,
                         device_class="battery",
+                    )
+                ),
+                vol.Required(
+                    CONF_WINDOW_HOURS, default=DEFAULT_WINDOW_HOURS
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=1,
+                        max=720,
+                        step=1,
+                        unit_of_measurement="h",
+                        mode=selector.NumberSelectorMode.BOX,
                     )
                 ),
             }

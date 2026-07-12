@@ -6,7 +6,8 @@
         "description": "Select the battery sensor to mirror.",
         "data": {
           "name": "Name",
-          "source_entity": "Battery level input"
+          "source_entity": "Battery level input",
+          "window_hours": "History window (hours)"
         }
       }
     }

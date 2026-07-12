@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
+from homeassistant.components.recorder import get_instance, history
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -12,9 +15,32 @@ from homeassistant.const import PERCENTAGE, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.util import dt as dt_util
 
-from .const import CONF_NAME, CONF_SOURCE_ENTITY, DOMAIN
+from .const import (
+    CONF_NAME,
+    CONF_SOURCE_ENTITY,
+    CONF_WINDOW_HOURS,
+    DEFAULT_WINDOW_HOURS,
+    DOMAIN,
+)
+
+# How often the drain rate is recomputed from history.
+UPDATE_INTERVAL = timedelta(minutes=5)
+
+
+def _device_info(entry: ConfigEntry, name: str) -> DeviceInfo:
+    """Build the shared device info for a Battery Drain instance."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=name,
+        manufacturer="Battery Drain",
+        model="Battery Drain instance",
+    )
 
 
 async def async_setup_entry(
@@ -22,11 +48,17 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the Battery Drain sensor from a config entry."""
+    """Set up the Battery Drain sensors from a config entry."""
     source_entity = entry.data[CONF_SOURCE_ENTITY]
     name = entry.data[CONF_NAME]
+    window_hours = int(entry.data.get(CONF_WINDOW_HOURS, DEFAULT_WINDOW_HOURS))
 
-    async_add_entities([BatteryDrainSensor(entry, name, source_entity)])
+    async_add_entities(
+        [
+            BatteryDrainSensor(entry, name, source_entity),
+            BatteryDrainRateSensor(entry, name, source_entity, window_hours),
+        ]
+    )
 
 
 class BatteryDrainSensor(SensorEntity):
@@ -45,12 +77,7 @@ class BatteryDrainSensor(SensorEntity):
         self._source_entity = source_entity
         self._attr_name = "Output"
         self._attr_unique_id = f"{entry.entry_id}_output"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=name,
-            manufacturer="Battery Drain",
-            model="Battery Drain instance",
-        )
+        self._attr_device_info = _device_info(entry, name)
 
     async def async_added_to_hass(self) -> None:
         """Register callbacks and set the initial state."""
@@ -82,3 +109,114 @@ class BatteryDrainSensor(SensorEntity):
 
         self._attr_available = True
         self._attr_native_value = source_state.state
+
+
+class BatteryDrainRateSensor(SensorEntity):
+    """A sensor that computes the drain rate (%/h) from history."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "%/h"
+    _attr_icon = "mdi:battery-arrow-down"
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_suggested_display_precision = 2
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        name: str,
+        source_entity: str,
+        window_hours: int,
+    ) -> None:
+        """Initialize the drain rate sensor."""
+        self._source_entity = source_entity
+        self._window_hours = window_hours
+        self._attr_name = "Drain rate"
+        self._attr_unique_id = f"{entry.entry_id}_drain_rate"
+        self._attr_device_info = _device_info(entry, name)
+        self._attr_extra_state_attributes = {
+            "source_entity": source_entity,
+            "window_hours": window_hours,
+        }
+
+    async def async_added_to_hass(self) -> None:
+        """Register periodic recomputation and source-change updates."""
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._async_recompute, UPDATE_INTERVAL
+            )
+        )
+        self.async_on_remove(
+            async_track_state_change_event(
+                self.hass, [self._source_entity], self._async_source_changed
+            )
+        )
+        await self._async_update_drain_rate()
+
+    @callback
+    def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
+        """Recompute when the source entity changes."""
+        self.hass.async_create_task(self._async_update_drain_rate())
+
+    async def _async_recompute(self, now: datetime) -> None:
+        """Periodic recomputation callback."""
+        await self._async_update_drain_rate()
+
+    async def _async_update_drain_rate(self) -> None:
+        """Query history and update the drain rate."""
+        end_time = dt_util.utcnow()
+        start_time = end_time - timedelta(hours=self._window_hours)
+
+        states = await get_instance(self.hass).async_add_executor_job(
+            history.state_changes_during_period,
+            self.hass,
+            start_time,
+            end_time,
+            self._source_entity,
+        )
+
+        points = self._extract_points(states.get(self._source_entity, []))
+        self._attr_native_value = _drain_rate_per_hour(points)
+        self._attr_available = self._attr_native_value is not None
+        self.async_write_ha_state()
+
+    @staticmethod
+    def _extract_points(states: list) -> list[tuple[float, float]]:
+        """Convert states into (epoch_seconds, value) numeric points."""
+        points: list[tuple[float, float]] = []
+        for state in states:
+            if state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                continue
+            try:
+                value = float(state.state)
+            except (ValueError, TypeError):
+                continue
+            points.append((state.last_updated.timestamp(), value))
+        return points
+
+
+def _drain_rate_per_hour(
+    points: list[tuple[float, float]],
+) -> float | None:
+    """Return the drain rate in %/h via least-squares linear regression.
+
+    Positive means the battery is discharging.
+    """
+    if len(points) < 2:
+        return None
+
+    n = len(points)
+    # Use hours relative to the first point for numerical stability.
+    t0 = points[0][0]
+    xs = [(t - t0) / 3600.0 for t, _ in points]
+    ys = [v for _, v in points]
+
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    denominator = sum((x - mean_x) ** 2 for x in xs)
+    if denominator == 0:
+        return None
+
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denominator
+    # slope is %/h of change; drain (discharge) is a decrease, so negate.
+    return round(-slope, 2)

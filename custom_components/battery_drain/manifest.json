@@ -3,6 +3,7 @@
   "name": "Battery Drain",
   "codeowners": ["@tarymaas"],
   "config_flow": true,
+  "dependencies": ["recorder"],
   "documentation": "https://github.com/tarymaas/battery_drain",
   "issue_tracker": "https://github.com/tarymaas/battery_drain/issues",
   "iot_class": "local_polling",
