@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 
 from homeassistant.components.recorder import get_instance, history
@@ -37,6 +38,8 @@ from .const import (
 
 # How often the drain rate is recomputed from history.
 UPDATE_INTERVAL = timedelta(minutes=5)
+
+_LOGGER = logging.getLogger(__name__)
 
 # How far back statistics are backfilled from the source entity.
 BACKFILL_MAX_AGE = timedelta(days=365)
@@ -125,6 +128,11 @@ class BatteryDrainSensor(SensorEntity):
         )
         rows = stats.get(self._source_entity)
         if not rows:
+            _LOGGER.warning(
+                "No long-term statistics found for %s; cannot backfill %s",
+                self._source_entity,
+                self.entity_id,
+            )
             return
 
         metadata = StatisticMetaData(
@@ -133,6 +141,7 @@ class BatteryDrainSensor(SensorEntity):
             source="recorder",
             statistic_id=self.entity_id,
             unit_of_measurement=PERCENTAGE,
+            unit_class="unitless",
             **_MEAN_METADATA,
         )
         statistic_data = [
@@ -145,6 +154,12 @@ class BatteryDrainSensor(SensorEntity):
             for row in rows
         ]
         async_import_statistics(self.hass, metadata, statistic_data)
+        _LOGGER.debug(
+            "Backfilled %d statistics rows for %s from %s",
+            len(statistic_data),
+            self.entity_id,
+            self._source_entity,
+        )
 
     @callback
     def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -234,6 +249,11 @@ class BatteryDrainRateSensor(SensorEntity):
         )
         rows = stats.get(self._source_entity)
         if not rows:
+            _LOGGER.warning(
+                "No long-term statistics found for %s; cannot backfill %s",
+                self._source_entity,
+                self.entity_id,
+            )
             return
 
         # (epoch_seconds, mean_value) points of the source battery level.
@@ -265,6 +285,10 @@ class BatteryDrainRateSensor(SensorEntity):
             )
 
         if not statistic_data:
+            _LOGGER.warning(
+                "Not enough source data to backfill drain rate for %s",
+                self.entity_id,
+            )
             return
 
         metadata = StatisticMetaData(
@@ -273,9 +297,15 @@ class BatteryDrainRateSensor(SensorEntity):
             source="recorder",
             statistic_id=self.entity_id,
             unit_of_measurement="%/h",
+            unit_class=None,
             **_MEAN_METADATA,
         )
         async_import_statistics(self.hass, metadata, statistic_data)
+        _LOGGER.debug(
+            "Backfilled %d drain rate statistics rows for %s",
+            len(statistic_data),
+            self.entity_id,
+        )
 
     @callback
     def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
