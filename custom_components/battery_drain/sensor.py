@@ -76,6 +76,8 @@ async def async_setup_entry(
         [
             BatteryDrainSensor(entry, name, source_entity),
             BatteryDrainRateSensor(entry, name, source_entity, window_hours),
+            BatteryDrainRateSmoothedSensor(entry, name, source_entity, window_hours),
+            BatteryDrainDurationSensor(entry, name, source_entity, window_hours),
         ]
     )
 
@@ -272,7 +274,7 @@ class BatteryDrainRateSensor(SensorEntity):
             # Slide the window: keep points within [hour_ts - window, hour_ts].
             while points[left][0] < hour_ts - window_seconds:
                 left += 1
-            rate = _drain_rate_per_hour(points[left : right + 1])
+            rate = self._compute_rate(points[left : right + 1])
             if rate is None:
                 continue
             statistic_data.append(
@@ -296,7 +298,7 @@ class BatteryDrainRateSensor(SensorEntity):
             name=None,
             source="recorder",
             statistic_id=self.entity_id,
-            unit_of_measurement="%/h",
+            unit_of_measurement=self._attr_native_unit_of_measurement,
             unit_class=None,
             **_MEAN_METADATA,
         )
@@ -330,9 +332,13 @@ class BatteryDrainRateSensor(SensorEntity):
         )
 
         points = self._extract_points(states.get(self._source_entity, []))
-        self._attr_native_value = _drain_rate_per_hour(points)
+        self._attr_native_value = self._compute_rate(points)
         self._attr_available = self._attr_native_value is not None
         self.async_write_ha_state()
+
+    def _compute_rate(self, points: list[tuple[float, float]]) -> float | None:
+        """Compute the drain rate from (epoch_seconds, value) points."""
+        return _drain_rate_per_hour(points)
 
     @staticmethod
     def _extract_points(states: list) -> list[tuple[float, float]]:
@@ -349,6 +355,63 @@ class BatteryDrainRateSensor(SensorEntity):
         return points
 
 
+class BatteryDrainRateSmoothedSensor(BatteryDrainRateSensor):
+    """A drain rate sensor averaging all discharge periods in the window."""
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        name: str,
+        source_entity: str,
+        window_hours: int,
+    ) -> None:
+        """Initialize the smoothed drain rate sensor."""
+        super().__init__(entry, name, source_entity, window_hours)
+        self._attr_name = "Drain rate (smoothed)"
+        self._attr_unique_id = f"{entry.entry_id}_drain_rate_smoothed"
+
+    def _compute_rate(self, points: list[tuple[float, float]]) -> float | None:
+        """Average the drain over the whole window instead of the last streak."""
+        return _smoothed_drain_rate_per_hour(points)
+
+
+class BatteryDrainDurationSensor(BatteryDrainRateSensor):
+    """A sensor estimating full battery capacity duration in days."""
+
+    _attr_native_unit_of_measurement = "d"
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        name: str,
+        source_entity: str,
+        window_hours: int,
+    ) -> None:
+        """Initialize the duration sensor."""
+        super().__init__(entry, name, source_entity, window_hours)
+        self._attr_name = "Duration"
+        self._attr_unique_id = f"{entry.entry_id}_duration"
+
+    def _compute_rate(self, points: list[tuple[float, float]]) -> float | None:
+        """Full capacity duration in days from the smoothed drain rate."""
+        rate = _smoothed_drain_rate_per_hour(points)
+        if rate is None or rate <= 0:
+            return None
+        return round(100 / 24 / rate, 2)
+
+
+def _derivatives(points: list[tuple[float, float]]) -> list[float]:
+    """Return simple numerical derivatives between consecutive points, in %/h."""
+    derivatives: list[float] = []
+    for (t_prev, v_prev), (t_cur, v_cur) in zip(points, points[1:]):
+        dt_hours = (t_cur - t_prev) / 3600.0
+        if dt_hours <= 0:
+            continue
+        derivatives.append((v_cur - v_prev) / dt_hours)
+    return derivatives
+
+
 def _drain_rate_per_hour(
     points: list[tuple[float, float]],
 ) -> float | None:
@@ -362,13 +425,7 @@ def _drain_rate_per_hour(
     if len(points) < 2:
         return None
 
-    # Simple numerical derivative between consecutive points, in %/h.
-    derivatives: list[float] = []
-    for (t_prev, v_prev), (t_cur, v_cur) in zip(points, points[1:]):
-        dt_hours = (t_cur - t_prev) / 3600.0
-        if dt_hours <= 0:
-            continue
-        derivatives.append((v_cur - v_prev) / dt_hours)
+    derivatives = _derivatives(points)
 
     # Collect the trailing streak of negative derivatives (discharging).
     streak: list[float] = []
@@ -381,5 +438,26 @@ def _drain_rate_per_hour(
         return None
 
     mean_derivative = sum(streak) / len(streak)
+    # Drain (discharge) is a decrease, so negate to report a positive rate.
+    return round(-mean_derivative, 2)
+
+
+def _smoothed_drain_rate_per_hour(
+    points: list[tuple[float, float]],
+) -> float | None:
+    """Return the average drain rate in %/h over all points in the window.
+
+    Averages every negative derivative (discharge period) in the window,
+    not just the trailing streak. Returns None if there was no discharging.
+    Positive result means discharging.
+    """
+    if len(points) < 2:
+        return None
+
+    negatives = [d for d in _derivatives(points) if d < 0]
+    if not negatives:
+        return None
+
+    mean_derivative = sum(negatives) / len(negatives)
     # Drain (discharge) is a decrease, so negate to report a positive rate.
     return round(-mean_derivative, 2)
