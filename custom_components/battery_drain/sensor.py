@@ -352,25 +352,34 @@ class BatteryDrainRateSensor(SensorEntity):
 def _drain_rate_per_hour(
     points: list[tuple[float, float]],
 ) -> float | None:
-    """Return the drain rate in %/h via least-squares linear regression.
+    """Return the drain rate in %/h from the trailing discharge streak.
 
-    Positive means the battery is discharging.
+    Computes the simple numerical derivative between consecutive points,
+    then averages the most recent derivatives for as long as they are
+    negative (discharging). Returns None if the latest derivative is not
+    negative (battery idle or charging). Positive result means discharging.
     """
     if len(points) < 2:
         return None
 
-    n = len(points)
-    # Use hours relative to the first point for numerical stability.
-    t0 = points[0][0]
-    xs = [(t - t0) / 3600.0 for t, _ in points]
-    ys = [v for _, v in points]
+    # Simple numerical derivative between consecutive points, in %/h.
+    derivatives: list[float] = []
+    for (t_prev, v_prev), (t_cur, v_cur) in zip(points, points[1:]):
+        dt_hours = (t_cur - t_prev) / 3600.0
+        if dt_hours <= 0:
+            continue
+        derivatives.append((v_cur - v_prev) / dt_hours)
 
-    mean_x = sum(xs) / n
-    mean_y = sum(ys) / n
-    denominator = sum((x - mean_x) ** 2 for x in xs)
-    if denominator == 0:
+    # Collect the trailing streak of negative derivatives (discharging).
+    streak: list[float] = []
+    for derivative in reversed(derivatives):
+        if derivative >= 0:
+            break
+        streak.append(derivative)
+
+    if not streak:
         return None
 
-    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denominator
-    # slope is %/h of change; drain (discharge) is a decrease, so negate.
-    return round(-slope, 2)
+    mean_derivative = sum(streak) / len(streak)
+    # Drain (discharge) is a decrease, so negate to report a positive rate.
+    return round(-mean_derivative, 2)
